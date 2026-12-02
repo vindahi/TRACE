@@ -1,0 +1,118 @@
+skill_id: our-model-router-v4
+version: 4.0.0
+scope: our_only
+objective: Execute the legacy strict visual routing policy with base_sc4 replaced only by grpo.
+
+inputs:
+  stage: pre_retrieval or post_retrieval
+  difficulty_label: easy or hard
+  openness_label: open or closed
+  content_type: normalized dataset content type
+  retrieval: unavailable before retrieval; raw retrieval statistics after retrieval
+  thresholds: strict-dual thresholds from the active config
+
+routes:
+  skill: Skill retrieval and skill-bank execution without GRPO.
+  grpo: GRPO execution without skill retrieval.
+  dual: Skill retrieval together with GRPO execution.
+
+decision_table:
+  - rule_id: open_reusable_skill
+    route: skill
+    match:
+      - field: openness_label
+        operator: eq
+        value: open
+      - field: content_type
+        operator: in
+        values: [modality, size, quantity]
+  - rule_id: open_color_grpo_replaces_bs4
+    route: grpo
+    match:
+      - field: openness_label
+        operator: eq
+        value: open
+      - field: content_type
+        operator: eq
+        value: color
+  - rule_id: open_other_grpo
+    route: grpo
+    match:
+      - field: openness_label
+        operator: eq
+        value: open
+  - rule_id: closed_pre_retrieval_skill
+    route: skill
+    match:
+      - field: openness_label
+        operator: eq
+        value: closed
+      - field: stage
+        operator: eq
+        value: pre_retrieval
+  - rule_id: closed_hard_strict_dual
+    route: dual
+    match:
+      - field: openness_label
+        operator: eq
+        value: closed
+      - field: stage
+        operator: eq
+        value: post_retrieval
+      - field: difficulty_label
+        operator: eq
+        value: hard
+      - field: retrieval.available
+        operator: eq
+        value: true
+      - field: retrieval.top_score
+        operator: gte_ref
+        ref: thresholds.strict_dual_min_retrieval_score
+      - field: retrieval.top_content_match
+        operator: required_true_ref
+        ref: thresholds.require_content_match
+      - field: retrieval.top_family_support_count
+        operator: gte_ref
+        ref: thresholds.strict_dual_min_family_support
+      - field: retrieval.top_family_average_exact_match
+        operator: gte_ref
+        ref: thresholds.strict_dual_min_family_exact_match
+  - rule_id: closed_post_retrieval_skill
+    route: skill
+    match:
+      - field: openness_label
+        operator: eq
+        value: closed
+      - field: stage
+        operator: eq
+        value: post_retrieval
+
+decision_rules:
+  open:
+    - If content_type is modality, size, or quantity, select skill.
+    - If content_type is color, select grpo as the only replacement for the removed base_sc4 route.
+    - Otherwise, select grpo.
+    - Ignore difficulty and retrieval statistics for open tasks.
+  closed_pre_retrieval:
+    - Select skill so retrieval runs before the final decision.
+  closed_post_retrieval:
+    - Select dual only when difficulty is hard and every strict-dual condition below passes.
+    - Retrieval score is at least strict_dual_min_retrieval_score.
+    - If content matching is required, top_content_match is true.
+    - Family support count is at least strict_dual_min_family_support.
+    - Family average exact match is at least strict_dual_min_family_exact_match.
+    - Otherwise, select skill.
+
+constraints:
+  - Evaluate decision_table from top to bottom and select the first matching row.
+  - Return the exact rule_id and route from that row; do not invent or reinterpret a rule.
+  - Never select base_sc4; it is not an allowed route for Our.
+  - Use only the supplied routing fields and thresholds.
+  - Do not answer the VQA task or use the question, image, reference answer, reward, or metrics.
+
+output:
+  format: json_only
+  rule_id: exact rule_id from the first matching decision_table row
+  route: one of skill, grpo, dual
+  reason: one short sentence
+  confidence: number from 0 to 1

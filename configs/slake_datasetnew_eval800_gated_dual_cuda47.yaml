@@ -1,0 +1,131 @@
+experiment_name: datasetnew_eval800_adaptive_router_gated_dual_cuda47
+method: adaptive_router_gated_dual
+output_dir: logs
+
+dataset:
+  name: datasetnew_eval800
+  manifest_path: datasetnew/slake_eval_after_coldstart_800.json
+  eval_split: test
+  max_samples: 800
+  sequential_order: manifest
+  order_seed: 7
+
+model:
+  backend: hf_multimodal
+  model_family: qwen3_5
+  local_model_path: /data/zuoruifan/hf_cache/models--Qwen--Qwen3.5-4B/Qwen--Qwen3.5-4B/Qwen3.5-4B
+  num_candidates: 4
+  max_new_tokens: 256
+  temperature: 0.7
+  top_p: 0.8
+  top_k: 20
+  repetition_penalty: 1.0
+  presence_penalty: 0.0
+  do_sample: true
+  enable_thinking: false
+  device: cuda
+  torch_device_map: auto
+  use_flash_attention: false
+  trust_remote_code: false
+  system_prompt: >
+    You are a careful medical visual question answering assistant. Use only visible
+    image evidence and the question. If evidence is weak, answer conservatively and
+    avoid hallucinating diagnoses.
+
+retrieval:
+  top_k: 3
+  word_ngram_weight: 0.6
+  char_ngram_weight: 0.4
+  semantic_weight: 0.35
+  metadata_weight: 0.45
+  history_weight: 0.10
+  require_question_type_match: true
+  require_answer_style_match: true
+  require_modality_match: true
+  require_content_match: true
+  modality_mismatch_penalty: 0.35
+  content_mismatch_penalty: 0.45
+  weak_signal_penalty: 0.10
+  score_threshold: 0.10
+
+reward:
+  alpha: 0.5
+  beta: 0.25
+  agreement_weight: 0.85
+  format_weight: 0.10
+  conservativeness_weight: 0.05
+  positive_memory_threshold: 0.6
+
+grpo:
+  enable_lora_adaptation: true
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  freeze_vision: true
+  clip_epsilon: 0.2
+  kl_coef: 0.02
+  update_steps: 1
+  learning_rate: 1.0e-5
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  mini_batch_size: 4
+  advantage_eps: 1.0e-6
+  save_adapter_every: 25
+
+semantic_encoder:
+  backend: tfidf
+  device: cpu
+  batch_size: 16
+
+pseudo_label:
+  closed_min_votes: 3
+  open_min_votes: 2
+  abnormality_closed_min_votes: 3
+  min_vote_margin: 1
+  skip_grpo_on_low_confidence: true
+  skip_skill_extraction_on_low_confidence: true
+  conservative_low_confidence_selection: true
+
+skill_coupling:
+  guided_rollout_ratio: 0.5
+  adherence_reward_weight: 0.05
+  violation_penalty: 0.05
+  min_retrieval_score_for_guidance: 0.30
+  min_retrieval_score_for_reward: 0.40
+  require_content_match_for_guidance: true
+  skill_extraction_min_advantage: 0.0
+  skill_extraction_min_score: 0.6
+
+banking:
+  add_threshold: 0.72
+  merge_threshold: 0.58
+  novelty_threshold: 0.30
+  max_examples_per_skill: 3
+  max_skills: 256
+
+runtime:
+  seed: 7
+  env:
+    VLLM_USE_FLASHINFER_SAMPLER: "0"
+  cuda_visible_devices: "4,7"
+  save_traces: true
+  save_bank_every: 10
+  show_progress: true
+  resume: false
+  prefix_metric_windows:
+    - 50
+    - 100
+    - 150
+    - 200
+    - 250
+    - 300
+    - 350
+    - 400
+    - 450
+    - 500
+    - 550
+    - 600
+    - 650
+    - 700
+    - 750
+    - 800

@@ -1,0 +1,45 @@
+skill_id: our-model-router-v3
+version: 3.0.0
+scope: our_only
+objective: Execute the Our two-stage routing policy without using base_sc4.
+
+inputs:
+  stage: pre_retrieval or post_retrieval
+  difficulty_label: easy or hard
+  openness_label: open or closed
+  content_type: normalized dataset content type
+  retrieval: unavailable before retrieval; raw retrieval statistics after retrieval
+  thresholds: strict-dual thresholds from the active config
+
+routes:
+  skill: Skill retrieval and skill-bank execution without GRPO.
+  grpo: GRPO execution without skill retrieval.
+  dual: Skill retrieval together with GRPO execution.
+
+decision_rules:
+  open:
+    - If content_type is modality, size, or quantity, select skill.
+    - If content_type is color, select grpo.
+    - Otherwise, select grpo.
+    - Ignore difficulty and retrieval statistics for open tasks.
+  closed_pre_retrieval:
+    - Select skill so retrieval runs before the final decision.
+  closed_post_retrieval:
+    - Select dual only when difficulty is hard and every strict-dual condition below passes.
+    - Retrieval score is at least strict_dual_min_retrieval_score.
+    - If content matching is required, top_content_match is true.
+    - Family support count is at least strict_dual_min_family_support.
+    - Family average exact match is at least strict_dual_min_family_exact_match.
+    - Otherwise, select skill.
+
+constraints:
+  - Apply the rules literally; do not infer a different policy.
+  - Never select base_sc4; it is not an allowed route for Our.
+  - Use only the supplied routing fields and thresholds.
+  - Do not answer the VQA task or use the question, image, reference answer, reward, or metrics.
+
+output:
+  format: json_only
+  route: one of skill, grpo, dual
+  reason: one short sentence
+  confidence: number from 0 to 1

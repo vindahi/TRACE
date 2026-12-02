@@ -1,0 +1,189 @@
+experiment_name: our
+method: adaptive_router_strict_dual_visual_open
+output_dir: logs
+dataset:
+  name: dataset_visual_open_800
+  # Skill/Our 直接运行后800条；Base 启动器会覆盖为 cold-start 200 + eval 800 的规范1000条manifest。
+  manifest_path: dataset_visual_open_1000/slake_eval_800.json
+  eval_split: test
+  max_samples: 800
+  sequential_order: manifest
+  order_seed: 7
+model:
+  backend: auto
+  model_family: qwen3_5
+  local_model_path: /data/zuoruifan/hf_cache/models--Qwen--Qwen3.5-4B/Qwen--Qwen3.5-4B/Qwen3.5-4B
+  num_candidates: 4
+  max_new_tokens: 256
+  temperature: 0.7
+  top_p: 0.8
+  top_k: 20
+  repetition_penalty: 1.0
+  presence_penalty: 0.0
+  do_sample: true
+  enable_thinking: false
+  device: cuda
+  torch_device_map: auto
+  hf_device_ids: []
+  hf_max_memory_fraction_per_model: 0.35
+  hf_low_memory_weight_budget_gb_per_device: 6.0
+  # Our 空闲时在每张 GRPO/HF 训练卡预占一半总显存；进入 scoring/GRPO 时自动释放，结束后立即恢复。
+  grpo_idle_memory_reservation_fraction: 0.5
+  single_gpu_grpo_fallback_to_hf: true
+  auto_gpu_selection_by_free_memory: true
+  hybrid_low_memory_fallback_to_hf: true
+  hybrid_min_vllm_free_gb: 28.0
+  hybrid_min_hf_training_free_gb: 24.0
+  vllm_device_ids: []
+  vllm_auto_tensor_parallel: true
+  vllm_gpu_memory_utilization: 0.85
+  vllm_max_model_len: 4096
+  # 单次候选生成仍保持4个候选；提高调度容量，让vLLM并行处理候选、路由和多输出序列。
+  vllm_max_num_seqs: 32
+  vllm_inference_min_num_seqs: 64
+  vllm_max_num_batched_tokens: 32768
+  vllm_dtype: auto
+  vllm_enable_lora: true
+  vllm_lora_sync_interval: 1
+  vllm_lora_name: online_adapter
+  vllm_lora_int_id: 1
+  vllm_lora_load_inplace: true
+  vllm_max_loras: 2
+  vllm_max_lora_rank: 64
+  vllm_reload_on_lora_sync: false
+  vllm_score_candidates_after_generation: false
+  vllm_use_multi_output_sampling: true
+  vllm_mm_min_pixels: 784
+  vllm_mm_max_pixels: 1003520
+  vllm_limit_images_per_prompt: 1
+  vllm_limit_videos_per_prompt: 0
+  vllm_enforce_eager: false
+  vllm_shutdown_timeout: 30
+  use_flash_attention: false
+  trust_remote_code: false
+  system_prompt: 'You are a careful medical visual question answering assistant. Use
+    only visible image evidence and the question. If evidence is weak, answer conservatively
+    and avoid hallucinating diagnoses.
+
+    '
+retrieval:
+  top_k: 3
+  word_ngram_weight: 0.6
+  char_ngram_weight: 0.4
+  semantic_weight: 0.35
+  metadata_weight: 0.45
+  history_weight: 0.1
+  require_question_type_match: true
+  require_answer_style_match: true
+  require_modality_match: true
+  require_content_match: true
+  modality_mismatch_penalty: 0.35
+  content_mismatch_penalty: 0.45
+  weak_signal_penalty: 0.1
+  score_threshold: 0.1
+reward:
+  alpha: 0.5
+  beta: 0.25
+  agreement_weight: 0.85
+  format_weight: 0.1
+  conservativeness_weight: 0.05
+  positive_memory_threshold: 0.6
+grpo:
+  enable_lora_adaptation: true
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  freeze_vision: true
+  clip_epsilon: 0.2
+  kl_coef: 0.02
+  update_steps: 1
+  learning_rate: 1.0e-05
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  mini_batch_size: 2
+  advantage_eps: 1.0e-06
+  save_adapter_every: 25
+semantic_encoder:
+  backend: tfidf
+  device: cpu
+  batch_size: 8
+pseudo_label:
+  closed_min_votes: 3
+  open_min_votes: 2
+  abnormality_closed_min_votes: 3
+  min_vote_margin: 1
+  skip_grpo_on_low_confidence: true
+  skip_skill_extraction_on_low_confidence: true
+  conservative_low_confidence_selection: true
+skill_coupling:
+  guided_rollout_ratio: 0.5
+  adherence_reward_weight: 0.05
+  violation_penalty: 0.05
+  min_retrieval_score_for_guidance: 0.3
+  min_retrieval_score_for_reward: 0.4
+  require_content_match_for_guidance: true
+  skill_extraction_min_advantage: 0.0
+  skill_extraction_min_score: 0.6
+  strict_dual_min_retrieval_score: 0.75
+  strict_dual_min_family_support: 3
+  strict_dual_min_family_exact_match: 0.75
+model_router:
+  # 仅 our 启用：模型按 skill 中的规则执行检索前/检索后两阶段路由。
+  enabled: true
+  # 路由规则本身作为独立 skill 保存，修改后应使用新的日志版本，不能续传旧路由结果。
+  skill_path: configs/skills/our_model_router.yaml
+  allowed_routes:
+  - skill
+  - grpo
+  - dual
+  fallback_route: skill
+  # 路由调用使用确定性解码；fallback 只处理输出格式错误或越界路线，并写入 trace。
+  max_new_tokens: 96
+  temperature: 0.0
+  top_p: 1.0
+  require_labels: true
+  # 首次输出与路由决策表不一致时，让模型依据同一skill自行纠正一次。
+  policy_retry_attempts: 1
+  # 与含bs4版本保持同量级，并在整个800条流上均匀释放GRPO更新配额。
+  grpo_update_budget: 52
+banking:
+  add_threshold: 0.72
+  merge_threshold: 0.58
+  novelty_threshold: 0.3
+  max_examples_per_skill: 3
+  max_skills: 256
+transfer:
+  # 固定冷启动bank以隔离路由消融：后800条只检索，不新增或合并skill。
+  freeze_loaded_bank: true
+runtime:
+  seed: 7
+  env:
+    VLLM_USE_FLASHINFER_SAMPLER: '0'
+    VLLM_CACHE_ROOT: /data/zuoruifan/skillevoagent/.cache/vllm
+  cuda_visible_devices: 4,7
+  save_traces: true
+  save_bank_every: 10
+  show_progress: true
+  # 新实验日志目录自动命名为“日期_log_mark”，例如 20260715_visual_open_v1。
+  log_mark: visual_open_v1
+  # 当前实验固定写入该日期+mark版本目录；新版本实验需要同时修改这里和 log_mark。
+  log_group: 20260715_visual_open_v1
+  # 默认不续传；中断后通过启动脚本的 --resume 显式开启，避免普通启动误续传。
+  resume: false
+  prefix_metric_windows:
+  - 50
+  - 100
+  - 150
+  - 200
+  - 250
+  - 300
+  - 350
+  - 400
+  - 450
+  - 500
+  - 550
+  - 600
+  - 650
+  - 700
+  - 750
+  - 800

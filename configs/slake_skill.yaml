@@ -1,0 +1,170 @@
+experiment_name: slake_dual_mvp
+method: dual
+output_dir: outputs
+
+dataset:
+  name: slake
+  hf_repo_candidates:
+    - BoKelvin/SLAKE
+    - acbbb/SLAKE
+    - Voxel51/SLAKE
+  cache_dir: data/raw/hf
+  image_root: data/raw/slake/imgs
+  eval_split: test
+  max_samples: 100
+  sequential_order: sample_id
+  order_seed: 7
+
+model:
+  # backend: hf_multimodal | vllm_hybrid | oracle_stub | echo
+  backend: vllm_hybrid
+  # model_family: auto | qwen2_5_vl | qwen3_vl | qwen3_5
+  model_family: qwen3_5
+  local_model_path: /data/zuoruifan/hf_cache/models--Qwen--Qwen3.5-4B/Qwen--Qwen3.5-4B/Qwen3.5-4B
+  num_candidates: 4
+  max_new_tokens: 4096
+  temperature: 0.8
+  top_p: 0.9
+  do_sample: true
+  device: cuda
+  # single keeps the torch trainer on the first visible GPU; auto lets Accelerate shard it.
+  torch_device_map: single
+  use_flash_attention: false
+  trust_remote_code: false
+  # vLLM rollout settings used only when backend=vllm_hybrid.
+  vllm_tensor_parallel_size: 1
+  vllm_gpu_memory_utilization: 0.85
+  vllm_max_model_len: 4096
+  vllm_max_num_seqs: 8
+  vllm_dtype: auto
+  vllm_enable_lora: true
+  # 1 means each saved LoRA update is visible to the next vLLM rollout.
+  # Larger values improve throughput but introduce delayed-policy rollouts.
+  vllm_lora_sync_interval: 1
+  vllm_lora_name: online_adapter
+  vllm_lora_int_id: 1
+  vllm_lora_load_inplace: true
+  vllm_max_loras: 16
+  vllm_max_lora_rank: 64
+  vllm_reload_on_lora_sync: false
+  # false avoids a torch scoring pass immediately after vLLM generation.
+  # GRPO still computes torch logprobs inside the update step.
+  vllm_score_candidates_after_generation: false
+  vllm_mm_min_pixels: 784
+  vllm_mm_max_pixels: 1003520
+  vllm_mm_fps: 1
+  vllm_limit_images_per_prompt: 1
+  vllm_limit_videos_per_prompt: 0
+  vllm_enforce_eager: false
+  system_prompt: >
+    You are a careful medical visual question answering assistant. Use only visible
+    image evidence and the question. If evidence is weak, answer conservatively and
+    avoid hallucinating diagnoses.
+
+retrieval:
+  top_k: 3
+  # internal lexical blend inside hybrid_rank
+  word_ngram_weight: 0.6
+  char_ngram_weight: 0.4
+  # global retrieval score blend across lexical / semantic / metadata / history
+  semantic_weight: 0.35
+  metadata_weight: 0.45
+  history_weight: 0.10
+  require_question_type_match: true
+  require_answer_style_match: true
+  require_modality_match: true
+  require_content_match: true
+  modality_mismatch_penalty: 0.35
+  content_mismatch_penalty: 0.45
+  weak_signal_penalty: 0.10
+  score_threshold: 0.10
+
+reward:
+  alpha: 0.5
+  beta: 0.25
+  agreement_weight: 0.75
+  format_weight: 0.15
+  conservativeness_weight: 0.10
+  positive_memory_threshold: 0.6
+
+implicit:
+  refinement_rounds: 1
+  num_refine_candidates: 1
+  refinement_temperature: 0.2
+  refinement_top_p: 0.9
+  enable_lora_adaptation: true
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  adaptation_steps: 1
+  learning_rate: 5.0e-5
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  save_adapter_every: 10
+
+grpo:
+  enable_lora_adaptation: true
+  lora_r: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  freeze_vision: true
+  clip_epsilon: 0.2
+  kl_coef: 0.02
+  update_steps: 1
+  learning_rate: 2.0e-5
+  max_grad_norm: 1.0
+  weight_decay: 0.0
+  mini_batch_size: 4
+  advantage_eps: 1.0e-6
+  save_adapter_every: 10
+
+semantic_encoder:
+  backend: auto
+  model_name: sentence-transformers/all-MiniLM-L6-v2
+  device: cpu
+  batch_size: 16
+
+pseudo_label:
+  closed_min_votes: 3
+  open_min_votes: 2
+  abnormality_closed_min_votes: 3
+  min_vote_margin: 1
+  skip_grpo_on_low_confidence: true
+  skip_skill_extraction_on_low_confidence: true
+  conservative_low_confidence_selection: true
+
+skill_coupling:
+  guided_rollout_ratio: 0.25
+  adherence_reward_weight: 0.0
+  violation_penalty: 0.12
+  min_retrieval_score_for_guidance: 0.35
+  min_retrieval_score_for_reward: 0.45
+  require_content_match_for_guidance: true
+  skill_extraction_min_advantage: 0.0
+  skill_extraction_min_score: 0.6
+
+banking:
+  add_threshold: 0.72
+  merge_threshold: 0.58
+  novelty_threshold: 0.30
+  max_examples_per_skill: 3
+  max_skills: 256
+  bank_score_weights:
+    answer: 0.4
+    reuse: 0.3
+    novelty: 0.2
+    specificity_penalty: 0.1
+
+runtime:
+  seed: 7
+  env:
+    # Avoid FlashInfer sampler JIT on hosts whose system nvcc is older than vLLM expects.
+    VLLM_USE_FLASHINFER_SAMPLER: "0"
+  # Configure the visible GPU ids for the Python process before torch/vLLM import.
+  # Examples: "0", "1", "0,1". Set null to inherit the shell environment.
+  cuda_visible_devices: "3"
+  save_traces: true
+  save_bank_every: 10
+  show_progress: true
+  resume: false
+  prefix_metric_windows: [50, 100]
