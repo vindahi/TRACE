@@ -7,7 +7,6 @@ from datasets import load_dataset
 from huggingface_hub import snapshot_download
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-token = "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"
 
 
 @retry(stop=stop_after_attempt(3), wait=wait_fixed(3))
