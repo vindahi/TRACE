@@ -52,6 +52,29 @@ def select_pseudo_label_with_encoder(answers: List[str], encoder: SemanticEncode
     return best_index, cleaned[best_index], similarities
 
 
+def consensus_admissible(
+    canonical_label: str,
+    distribution: Dict[str, int],
+    profile: QueryProfile,
+    config: PseudoLabelConfig,
+) -> bool:
+    ranked = sorted(distribution.items(), key=lambda item: item[1], reverse=True)
+    top_label, top_count = ranked[0] if ranked else ("", 0)
+    second_count = ranked[1][1] if len(ranked) > 1 else 0
+    min_votes = config.open_min_votes
+    if profile.question_type == "closed":
+        min_votes = (
+            config.abnormality_closed_min_votes
+            if profile.content_type_hint == "abnormality"
+            else config.closed_min_votes
+        )
+    return bool(
+        canonical_label == top_label
+        and top_count >= min_votes
+        and top_count - second_count >= config.min_vote_margin
+    )
+
+
 def select_pseudo_label_with_confidence(
     answers: List[str],
     profile: QueryProfile,
@@ -75,7 +98,7 @@ def select_pseudo_label_with_confidence(
         distribution[canonical] = distribution.get(canonical, 0) + 1
 
     ranked = sorted(distribution.items(), key=lambda item: item[1], reverse=True)
-    top_label, top_count = ranked[0] if ranked else ("", 0)
+    top_count = ranked[0][1] if ranked else 0
     second_count = ranked[1][1] if len(ranked) > 1 else 0
     margin = top_count - second_count
     canonical_label = canonical_answer(
@@ -85,18 +108,7 @@ def select_pseudo_label_with_confidence(
         content_type=profile.content_type_hint,
     )
 
-    min_votes = config.open_min_votes
-    if profile.question_type == "closed":
-        min_votes = (
-            config.abnormality_closed_min_votes
-            if profile.content_type_hint == "abnormality"
-            else config.closed_min_votes
-        )
-    high_confidence = bool(
-        canonical_label == top_label
-        and top_count >= min_votes
-        and margin >= config.min_vote_margin
-    )
+    high_confidence = consensus_admissible(canonical_label, distribution, profile, config)
     return PseudoLabelResult(
         best_index=best_index,
         label=label,

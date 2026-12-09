@@ -202,6 +202,17 @@ class BaseInferenceEngine(ABC):
     ) -> Dict[str, float]:
         return {}
 
+    def pseudo_label_update(
+        self,
+        sample: MedicalVQASample,
+        profile: QueryProfile,
+        injected_context: str,
+        target_trace: CandidateTrace,
+        grpo_config: GRPOConfig,
+        output_dir: Path,
+    ) -> Dict[str, float]:
+        return {}
+
     def load_state(
         self,
         output_dir: Path,
@@ -355,6 +366,24 @@ class OracleStubInferenceEngine(BaseInferenceEngine):
             "kl_last": float(mean_kl),
             "grad_norm_mean": 0.0,
             "advantage_mean": float(mean_adv),
+        }
+
+    def pseudo_label_update(
+        self,
+        sample: MedicalVQASample,
+        profile: QueryProfile,
+        injected_context: str,
+        target_trace: CandidateTrace,
+        grpo_config: GRPOConfig,
+        output_dir: Path,
+    ) -> Dict[str, float]:
+        return {
+            "update_steps": 0.0,
+            "loss_mean": 0.0,
+            "loss_last": 0.0,
+            "kl_mean": 0.0,
+            "kl_last": 0.0,
+            "grad_norm_mean": 0.0,
         }
 
 
@@ -1093,6 +1122,72 @@ class HFMultimodalInferenceEngine(BaseInferenceEngine):
         stats["advantage_mean"] = float(sum(candidate.advantage for candidate in candidates) / len(candidates))
         return stats
 
+    def pseudo_label_update(
+        self,
+        sample: MedicalVQASample,
+        profile: QueryProfile,
+        injected_context: str,
+        target_trace: CandidateTrace,
+        grpo_config: GRPOConfig,
+        output_dir: Path,
+    ) -> Dict[str, float]:
+        if not grpo_config.enable_lora_adaptation:
+            return {}
+
+        self._ensure_lora_adapter(
+            output_dir=output_dir,
+            adapter_name="grpo_adapter",
+            lora_r=grpo_config.lora_r,
+            lora_alpha=grpo_config.lora_alpha,
+            lora_dropout=grpo_config.lora_dropout,
+            target_modules=grpo_config.lora_target_modules,
+            freeze_vision=grpo_config.freeze_vision,
+        )
+        assert self._model is not None
+
+        trainable_params = [parameter for parameter in self._model.parameters() if parameter.requires_grad]
+        if not trainable_params:
+            return {}
+
+        if self._grpo_optimizer is None:
+            self._grpo_optimizer = torch.optim.AdamW(
+                trainable_params,
+                lr=grpo_config.learning_rate,
+                weight_decay=grpo_config.weight_decay,
+            )
+        optimizer = self._grpo_optimizer
+        self._model.train()
+        use_cache = getattr(self._model.config, "use_cache", None)
+        if use_cache is not None:
+            self._model.config.use_cache = False
+
+        batch = self._build_training_batch(
+            sample,
+            profile,
+            injected_context,
+            target_trace.trace_text,
+        )
+        losses: List[float] = []
+        grad_norms: List[float] = []
+        for _ in range(grpo_config.update_steps):
+            optimizer.zero_grad(set_to_none=True)
+            loss = self._model(**batch).loss
+            loss.backward()
+            grad_norm = torch.nn.utils.clip_grad_norm_(trainable_params, grpo_config.max_grad_norm)
+            optimizer.step()
+            losses.append(float(loss.detach().cpu()))
+            grad_norms.append(
+                float(grad_norm.detach().cpu()) if isinstance(grad_norm, torch.Tensor) else float(grad_norm)
+            )
+
+        self._model.eval()
+        if use_cache is not None:
+            self._model.config.use_cache = use_cache
+
+        if self.config.backend == "vllm_hybrid":
+            self.save_state(output_dir)
+        return summarize_update(losses, [], grad_norms, grpo_config)
+
     def load_state(
         self,
         output_dir: Path,
@@ -1227,6 +1322,25 @@ class VLLMHybridInferenceEngine(HFMultimodalInferenceEngine):
                 profile,
                 injected_context,
                 candidates,
+                grpo_config,
+                output_dir,
+            )
+
+    def pseudo_label_update(
+        self,
+        sample: MedicalVQASample,
+        profile: QueryProfile,
+        injected_context: str,
+        target_trace: CandidateTrace,
+        grpo_config: GRPOConfig,
+        output_dir: Path,
+    ) -> Dict[str, float]:
+        with self._hf_training_memory_window("pseudo_label_update"):
+            return super().pseudo_label_update(
+                sample,
+                profile,
+                injected_context,
+                target_trace,
                 grpo_config,
                 output_dir,
             )

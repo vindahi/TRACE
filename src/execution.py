@@ -11,6 +11,7 @@ GRPO_CAPABLE_METHODS = {
     "grpo",
     "dual",
     "dual_uncoupled",
+    "trace",
     "adaptive_router_gated_dual",
     "adaptive_router_strict_dual_visual_open",
 }
@@ -106,7 +107,7 @@ def resolve_execution_plan(
     requested_backend = model.backend
     model.requested_backend = requested_backend
     method = METHOD_ALIASES.get(config.method, config.method)
-    if method != METHOD_ALIASES["our"]:
+    if method not in {METHOD_ALIASES["our"], "trace"}:
         model.grpo_idle_memory_reservation_fraction = 0.0
     is_grpo_capable = method in GRPO_CAPABLE_METHODS
     is_inference_only = method in INFERENCE_ONLY_METHODS

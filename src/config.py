@@ -27,6 +27,7 @@ VALID_METHODS = {
     "grpo",
     "dual_uncoupled",
     "dual",
+    "trace",
     "adaptive_router",
     "adaptive_router_gated_dual",
     "adaptive_router_strict_dual_visual_open",
@@ -331,6 +332,20 @@ class ModelRouterConfig(BaseModel):
         return self
 
 
+class TraceConfig(BaseModel):
+    """tau_0 and tau_PL of the trust-aware router; T_t is binary (paper Eq. 5-9)."""
+
+    admissibility_threshold: float = 1.0
+    pseudo_label_trust_threshold: float = 1.0
+
+    @field_validator("admissibility_threshold", "pseudo_label_trust_threshold")
+    @classmethod
+    def _valid_trust_threshold(cls, value: float) -> float:
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("trace trust thresholds must be in [0, 1]")
+        return value
+
+
 class BankingConfig(BaseModel):
     add_threshold: float = 0.72
     merge_threshold: float = 0.58
@@ -425,6 +440,7 @@ class ExperimentConfig(BaseModel):
         "grpo",
         "dual_uncoupled",
         "dual",
+        "trace",
         "adaptive_router",
         "adaptive_router_gated_dual",
         "adaptive_router_strict_dual_visual_open",
@@ -439,6 +455,7 @@ class ExperimentConfig(BaseModel):
     semantic_encoder: SemanticEncoderConfig = SemanticEncoderConfig()
     pseudo_label: PseudoLabelConfig = PseudoLabelConfig()
     skill_coupling: SkillCouplingConfig = SkillCouplingConfig()
+    trace: TraceConfig = TraceConfig()
     model_router: ModelRouterConfig = ModelRouterConfig()
     banking: BankingConfig = BankingConfig()
     transfer: TransferConfig = TransferConfig()

@@ -9,6 +9,7 @@ import signal
 import shutil
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Dict, List, Sequence, Set
 
@@ -26,7 +27,13 @@ from .grpo_trainer import assign_group_advantages
 from .memory_bank import RawMemoryBank
 from .metrics import aggregate_metrics, evaluate_prediction
 from .modeling import build_inference_engine
-from .pseudo_label import PseudoLabelResult, select_pseudo_label, select_pseudo_label_with_confidence, select_pseudo_label_with_encoder
+from .pseudo_label import (
+    PseudoLabelResult,
+    consensus_admissible,
+    select_pseudo_label,
+    select_pseudo_label_with_confidence,
+    select_pseudo_label_with_encoder,
+)
 from .rewards import (
     answer_format_score,
     canonical_answer,
@@ -52,6 +59,8 @@ def set_seed(seed: int) -> None:
 ROUTER_METHOD = "adaptive_router"
 GATED_ROUTER_METHOD = "adaptive_router_gated_dual"
 STRICT_VISUAL_ROUTER_METHOD = "adaptive_router_strict_dual_visual_open"
+TRACE_METHOD = "trace"
+TRACE_CHANNEL_LABELS = {"none": "None", "skill": "Symbolic", "grpo": "Parametric", "dual": "Dual"}
 ROUTER_POLICY_LABELS = {
     ROUTER_METHOD: "closed->skill; open->base_sc4",
     GATED_ROUTER_METHOD: "closed_easy->skill; closed_hard_high_conf->dual; closed_hard_low_conf->skill; open->base_sc4",
@@ -60,6 +69,7 @@ ROUTER_POLICY_LABELS = {
         "open_modality/size/quantity->skill+canonicalizer; open_color->base_sc4+canonicalizer; "
         "open_other->grpo"
     ),
+    TRACE_METHOD: "predict_then_evolve; inadmissible->none; U_S&U_P&K->dual; U_S->skill; U_P->grpo",
 }
 ONLINE_METHODS = {
     "skill",
@@ -67,13 +77,14 @@ ONLINE_METHODS = {
     "grpo",
     "dual_uncoupled",
     "dual",
+    TRACE_METHOD,
     ROUTER_METHOD,
     GATED_ROUTER_METHOD,
     STRICT_VISUAL_ROUTER_METHOD,
 }
 SEMANTIC_SELECTION_METHODS = {*ONLINE_METHODS, "base_sc4"}
-SKILL_METHODS = {"skill", "dual", "dual_uncoupled", ROUTER_METHOD, GATED_ROUTER_METHOD, STRICT_VISUAL_ROUTER_METHOD}
-GRPO_METHODS = {"grpo", "dual", "dual_uncoupled", GATED_ROUTER_METHOD, STRICT_VISUAL_ROUTER_METHOD}
+SKILL_METHODS = {"skill", "dual", "dual_uncoupled", TRACE_METHOD, ROUTER_METHOD, GATED_ROUTER_METHOD, STRICT_VISUAL_ROUTER_METHOD}
+GRPO_METHODS = {"grpo", "dual", "dual_uncoupled", TRACE_METHOD, GATED_ROUTER_METHOD, STRICT_VISUAL_ROUTER_METHOD}
 
 
 class SkillEvoMedVQAPipeline:
@@ -318,11 +329,13 @@ class SkillEvoMedVQAPipeline:
             "memory_skip": 0,
             "implicit_update": 0,
             "grpo_update": 0,
+            "pseudo_label_update": 0,
             "grpo_skip_low_confidence": 0,
             "grpo_skip_zero_advantage": 0,
             "grpo_skip_budget": 0,
             "skill_skip_low_confidence": 0,
             "frozen_transfer_bank": 0,
+            "trace_none": 0,
         }
         for record in self.existing_trace_records:
             action = record.get("bank_action")
@@ -360,6 +373,9 @@ class SkillEvoMedVQAPipeline:
             self.config.method == STRICT_VISUAL_ROUTER_METHOD
             and self.config.model_router.enabled
         )
+
+    def _uses_trace(self) -> bool:
+        return self.config.method == TRACE_METHOD
 
     def _load_model_router_skill(self) -> None:
         if not self._uses_model_router():
@@ -995,6 +1011,127 @@ class SkillEvoMedVQAPipeline:
             return "dual"
         return "skill"
 
+    def _trace_guided_rollout_count(self, num_candidates: int, retrieved_skills: Sequence[Any]) -> int:
+        if not retrieved_skills:
+            return 0
+        guided = int(round(num_candidates * self.config.skill_coupling.guided_rollout_ratio))
+        return max(1, min(num_candidates, guided))
+
+    def _leave_one_out_rewards(
+        self,
+        candidates: Sequence[CandidateTrace],
+        profile: Any,
+        retrieved_skills: Sequence[Any],
+        retrieval_confidence: Dict[str, Any],
+    ) -> List[Dict[str, float]]:
+        breakdowns: List[Dict[str, float]] = []
+        for index, candidate in enumerate(candidates):
+            other_answers = [
+                other.answer for position, other in enumerate(candidates) if position != index
+            ]
+            if other_answers:
+                target = select_pseudo_label_with_confidence(
+                    other_answers,
+                    profile,
+                    self.config.pseudo_label,
+                    encoder=self.semantic_encoder,
+                ).label
+            else:
+                target = candidate.answer
+            breakdowns.append(
+                self._compute_rewards(
+                    [candidate],
+                    target,
+                    profile,
+                    retrieved_skills,
+                    retrieval_confidence,
+                    method="dual",
+                )[0]
+            )
+        return breakdowns
+
+    def _trace_routing_signals(
+        self,
+        candidates: Sequence[CandidateTrace],
+        best_candidate: CandidateTrace,
+        pseudo_result: PseudoLabelResult,
+        retrieval_confidence: Dict[str, Any],
+    ) -> Dict[str, float]:
+        advantage_spread = max((abs(candidate.advantage) for candidate in candidates), default=0.0)
+        symbolic_utility = float(
+            best_candidate.advantage >= self.config.skill_coupling.skill_extraction_min_advantage
+            and best_candidate.selection_score >= self.config.skill_coupling.skill_extraction_min_score
+        )
+        parametric_utility = float(
+            advantage_spread > self.config.grpo.advantage_eps
+            or float(pseudo_result.high_confidence) >= self.config.trace.pseudo_label_trust_threshold
+        )
+        # A frozen channel is copied unchanged, so it must never withhold a route.
+        if self._uses_frozen_transfer_bank():
+            symbolic_utility = 1.0
+        if not self.config.grpo.enable_lora_adaptation:
+            parametric_utility = 1.0
+        return {
+            "trust": float(pseudo_result.high_confidence),
+            "advantage_spread": float(advantage_spread),
+            "selected_advantage": float(best_candidate.advantage),
+            "selected_score": float(best_candidate.selection_score),
+            "symbolic_utility": symbolic_utility,
+            "parametric_utility": parametric_utility,
+            "compatibility": float(self._strict_dual_route_eligible(retrieval_confidence)),
+        }
+
+    def _trace_route(self, signals: Dict[str, float]) -> tuple[str, str]:
+        if signals["trust"] < self.config.trace.admissibility_threshold:
+            return "none", "inadmissible_feedback"
+        if (
+            signals["symbolic_utility"] >= 1.0
+            and signals["parametric_utility"] >= 1.0
+            and signals["compatibility"] >= 1.0
+        ):
+            return "dual", "both_channels_useful_and_compatible"
+        if signals["symbolic_utility"] >= 1.0:
+            return "skill", "symbolic_utility_only"
+        if signals["parametric_utility"] >= 1.0:
+            return "grpo", "parametric_utility_only"
+        return "none", "no_channel_utility"
+
+    def _trace_routing_summary(self, records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        channel_counts: Dict[str, int] = {}
+        reason_counts: Dict[str, int] = {}
+        signal_sums: Dict[str, float] = {}
+        objective_counts = {"grpo": 0, "pseudo_label": 0}
+        decision_count = 0
+        for record in records:
+            metadata = (record.get("best_candidate") or {}).get("metadata") or {}
+            routing = metadata.get("trace_routing") or {}
+            if not routing:
+                continue
+            decision_count += 1
+            channel = str(routing.get("channel") or "unknown")
+            channel_counts[channel] = channel_counts.get(channel, 0) + 1
+            reason = str(routing.get("reason") or "unknown")
+            reason_counts[reason] = reason_counts.get(reason, 0) + 1
+            for name, value in (routing.get("signals") or {}).items():
+                signal_sums[name] = signal_sums.get(name, 0.0) + float(value)
+            action = record.get("bank_action")
+            if action == "grpo_update":
+                objective_counts["grpo"] += 1
+            elif action == "pseudo_label_update":
+                objective_counts["pseudo_label"] += 1
+        return {
+            "enabled": self._uses_trace(),
+            "decision_count": decision_count,
+            "channel_counts": dict(sorted(channel_counts.items())),
+            "reason_counts": dict(sorted(reason_counts.items())),
+            "mean_signals": (
+                {name: total / decision_count for name, total in sorted(signal_sums.items())}
+                if decision_count
+                else {}
+            ),
+            "parametric_objective_counts": objective_counts,
+        }
+
     def _retrieve_context(self, sample: Any, profile: Any, method: str | None = None) -> tuple[str, List[str], List[Any]]:
         method = method or self.config.method
         injected_context = ""
@@ -1467,19 +1604,27 @@ class SkillEvoMedVQAPipeline:
                 break
             step_start = time.perf_counter()
             profile = build_query_profile(sample)
-            initial_route_method, initial_router_decision = self._select_route_before_execution(sample, profile)
+            if self._uses_trace():
+                # Eq. 1-3: every sample gets the same inference protocol, so the
+                # router cannot influence its own retrieval context or rollouts.
+                initial_route_method, initial_router_decision = "dual", {}
+            else:
+                initial_route_method, initial_router_decision = self._select_route_before_execution(sample, profile)
             injected_context, retrieved_ids, retrieved_skills = self._retrieve_context(
                 sample,
                 profile,
                 method=initial_route_method,
             )
             retrieval_confidence = self._retrieval_confidence(retrieved_skills, profile)
-            route_method, final_router_decision = self._route_after_retrieval(
-                sample,
-                profile,
-                initial_route_method,
-                retrieval_confidence,
-            )
+            if self._uses_trace():
+                route_method, final_router_decision = initial_route_method, {}
+            else:
+                route_method, final_router_decision = self._route_after_retrieval(
+                    sample,
+                    profile,
+                    initial_route_method,
+                    retrieval_confidence,
+                )
             router_decisions = (
                 [initial_router_decision, final_router_decision]
                 if self._uses_model_router()
@@ -1491,6 +1636,7 @@ class SkillEvoMedVQAPipeline:
             active_retrieved_skills = retrieved_skills
             if (
                 not self._uses_model_router()
+                and not self._uses_trace()
                 and route_method == "dual"
                 and retrieved_skills
                 and not retrieval_confidence.get("eligible_for_guidance", False)
@@ -1499,12 +1645,15 @@ class SkillEvoMedVQAPipeline:
                 active_retrieved_ids = []
                 active_retrieved_skills = []
             num_candidates = 1 if route_method == "base" else self.config.model.num_candidates
-            guided_count = self._guided_rollout_count(
-                num_candidates,
-                active_retrieved_skills,
-                retrieval_confidence,
-                method=route_method,
-            )
+            if self._uses_trace():
+                guided_count = self._trace_guided_rollout_count(num_candidates, active_retrieved_skills)
+            else:
+                guided_count = self._guided_rollout_count(
+                    num_candidates,
+                    active_retrieved_skills,
+                    retrieval_confidence,
+                    method=route_method,
+                )
             candidates = self.engine.generate_candidates(
                 sample,
                 profile,
@@ -1567,24 +1716,56 @@ class SkillEvoMedVQAPipeline:
             else:
                 pseudo_result = self._select_pseudo_label_result(candidates, profile)
                 pseudo_label = pseudo_result.label
-                reward_breakdowns = self._compute_rewards(
-                    candidates,
-                    pseudo_label,
-                    profile,
-                    active_retrieved_skills,
-                    retrieval_confidence,
-                    method=route_method,
-                )
+                if self._uses_trace():
+                    reward_breakdowns = self._leave_one_out_rewards(
+                        candidates,
+                        profile,
+                        active_retrieved_skills,
+                        retrieval_confidence,
+                    )
+                else:
+                    reward_breakdowns = self._compute_rewards(
+                        candidates,
+                        pseudo_label,
+                        profile,
+                        active_retrieved_skills,
+                        retrieval_confidence,
+                        method=route_method,
+                    )
                 best_index = max(
                     range(len(candidates)),
                     key=lambda candidate_index: reward_breakdowns[candidate_index]["total"],
                 )
                 if (
                     route_method == "dual"
+                    and not self._uses_trace()
                     and self.config.pseudo_label.conservative_low_confidence_selection
                     and not pseudo_result.high_confidence
                 ):
                     best_index = self._select_low_confidence_candidate(candidates, profile)
+                if self._uses_trace():
+                    # Eq. 5 gates the finalized answer, which leave-one-out scoring
+                    # may have moved away from the centroid-selected candidate.
+                    selected = candidates[best_index]
+                    selected_canonical = canonical_answer(
+                        selected.answer,
+                        profile.question_type,
+                        answer_style=profile.answer_style,
+                        content_type=profile.content_type_hint,
+                    )
+                    pseudo_result = replace(
+                        pseudo_result,
+                        best_index=best_index,
+                        label=selected.answer,
+                        canonical_label=selected_canonical,
+                        high_confidence=consensus_admissible(
+                            selected_canonical,
+                            pseudo_result.distribution,
+                            profile,
+                            self.config.pseudo_label,
+                        ),
+                    )
+                    pseudo_label = pseudo_result.label
 
             for candidate, reward_breakdown in zip(candidates, reward_breakdowns):
                 candidate.reward_breakdown = reward_breakdown
@@ -1639,6 +1820,21 @@ class SkillEvoMedVQAPipeline:
                     candidate.advantage = candidate.selection_score
 
             best_candidate = candidates[best_index]
+            trace_routing: Dict[str, Any] = {}
+            if self._uses_trace():
+                # Eq. 9 runs only once the answer and its evidence are finalized.
+                signals = self._trace_routing_signals(
+                    candidates,
+                    best_candidate,
+                    pseudo_result,
+                    retrieval_confidence,
+                )
+                route_method, route_reason = self._trace_route(signals)
+                trace_routing = {
+                    "channel": TRACE_CHANNEL_LABELS[route_method],
+                    "reason": route_reason,
+                    "signals": signals,
+                }
             visual_open_postprocess = self._maybe_postprocess_visual_open_answer(
                 best_candidate,
                 sample,
@@ -1670,8 +1866,17 @@ class SkillEvoMedVQAPipeline:
             bank_target_id = None
             update_stats: Dict[str, float] = {}
             skill_events: List[Dict[str, Any]] = []
+            pre_update_evidence = None
+            if self._uses_trace() and route_method == "dual":
+                # Both Dual operators must consume the same pre-update evidence.
+                pre_update_evidence = [
+                    (candidate, candidate.logprob, candidate.ref_logprob, candidate.kl_divergence)
+                    for candidate in candidates
+                ]
 
-            if route_method == "memory":
+            if route_method == "none":
+                bank_action = "trace_none"
+            elif route_method == "memory":
                 self.memory_bank.maybe_add(sample, best_candidate, self.config.reward.positive_memory_threshold)
                 bank_action = (
                     "memory_add"
@@ -1719,8 +1924,13 @@ class SkillEvoMedVQAPipeline:
                 best_candidate.metadata["implicit_update"] = update_stats
                 bank_action = "implicit_update"
             elif route_method in {"grpo", "dual", "dual_uncoupled"}:
-                has_advantage_signal = any(
-                    abs(candidate.advantage) > self.config.grpo.advantage_eps for candidate in candidates
+                advantage_spread = max(
+                    (abs(candidate.advantage) for candidate in candidates), default=0.0
+                )
+                has_advantage_signal = advantage_spread > self.config.grpo.advantage_eps
+                pseudo_label_trusted = (
+                    float(pseudo_result.high_confidence)
+                    >= self.config.trace.pseudo_label_trust_threshold
                 )
                 low_confidence_block = (
                     self.config.pseudo_label.skip_grpo_on_low_confidence
@@ -1729,28 +1939,42 @@ class SkillEvoMedVQAPipeline:
                 budget_allows_update = self._grpo_update_budget_allows(
                     existing_sample_count + index,
                     stream_size,
-                    bank_action_counts.get("grpo_update", 0),
+                    bank_action_counts.get("grpo_update", 0)
+                    + bank_action_counts.get("pseudo_label_update", 0),
                 )
-                allow_grpo_update = (
-                    has_advantage_signal
+                # Eq. 10: relative advantages first, trusted consensus as fallback target.
+                allow_parametric_update = (
+                    (has_advantage_signal or pseudo_label_trusted)
                     and not low_confidence_block
                     and budget_allows_update
                 )
-                if allow_grpo_update:
-                    update_stats = self.engine.grpo_update(
-                        sample,
-                        profile,
-                        active_context,
-                        candidates,
-                        self.config.grpo,
-                        self.output_dir,
-                    )
-                    best_candidate.metadata["grpo_update"] = update_stats
-                    bank_action = "grpo_update"
+                if allow_parametric_update:
+                    if has_advantage_signal:
+                        update_stats = self.engine.grpo_update(
+                            sample,
+                            profile,
+                            active_context,
+                            candidates,
+                            self.config.grpo,
+                            self.output_dir,
+                        )
+                        best_candidate.metadata["grpo_update"] = update_stats
+                        bank_action = "grpo_update"
+                    else:
+                        update_stats = self.engine.pseudo_label_update(
+                            sample,
+                            profile,
+                            active_context,
+                            best_candidate,
+                            self.config.grpo,
+                            self.output_dir,
+                        )
+                        best_candidate.metadata["pseudo_label_update"] = update_stats
+                        bank_action = "pseudo_label_update"
                 else:
                     if low_confidence_block:
                         skip_reason = "low_pseudo_confidence"
-                    elif not has_advantage_signal:
+                    elif not (has_advantage_signal or pseudo_label_trusted):
                         skip_reason = "zero_advantage_variance"
                     else:
                         skip_reason = "grpo_update_budget"
@@ -1758,7 +1982,7 @@ class SkillEvoMedVQAPipeline:
                     best_candidate.metadata["grpo_update"] = update_stats
                     if low_confidence_block:
                         bank_action = "grpo_skip_low_confidence"
-                    elif not has_advantage_signal:
+                    elif not (has_advantage_signal or pseudo_label_trusted):
                         bank_action = "grpo_skip_zero_advantage"
                     else:
                         bank_action = "grpo_skip_budget"
@@ -1798,6 +2022,12 @@ class SkillEvoMedVQAPipeline:
                             if grade.decision in {"add", "merge", "discard"}:
                                 bank_action_counts[grade.decision] = bank_action_counts.get(grade.decision, 0) + 1
 
+            if pre_update_evidence is not None:
+                for candidate, logprob, ref_logprob, kl_divergence in pre_update_evidence:
+                    candidate.logprob = logprob
+                    candidate.ref_logprob = ref_logprob
+                    candidate.kl_divergence = kl_divergence
+
             if bank_action is not None:
                 bank_action_counts[bank_action] = bank_action_counts.get(bank_action, 0) + 1
 
@@ -1817,6 +2047,8 @@ class SkillEvoMedVQAPipeline:
             best_candidate.metadata["router_decision"] = router_decision
             best_candidate.metadata["router_decisions"] = router_decisions
             best_candidate.metadata["visual_open_postprocess"] = visual_open_postprocess
+            if self._uses_trace():
+                best_candidate.metadata["trace_routing"] = trace_routing
             for candidate in candidates:
                 candidate.metadata.setdefault("route_method", route_method)
                 candidate.metadata.setdefault("router_policy", self._router_policy_label())
@@ -1909,7 +2141,10 @@ class SkillEvoMedVQAPipeline:
         summary["grpo_update_budget_stats"] = {
             "enabled": effective_grpo_budget is not None,
             "configured_budget": effective_grpo_budget,
-            "completed_updates": int(bank_action_counts.get("grpo_update", 0)),
+            "completed_updates": int(
+                bank_action_counts.get("grpo_update", 0)
+                + bank_action_counts.get("pseudo_label_update", 0)
+            ),
             "budget_skips": int(bank_action_counts.get("grpo_skip_budget", 0)),
             "stream_size": stream_size,
         }
@@ -1950,6 +2185,7 @@ class SkillEvoMedVQAPipeline:
             for method, values in sorted(route_stats.items())
         }
         summary["model_router_stats"] = self._model_router_summary(combined_records)
+        summary["trace_routing_stats"] = self._trace_routing_summary(combined_records)
         pseudo_count = pseudo_stats["high_confidence"] + pseudo_stats["low_confidence"]
         summary["pseudo_label_stats"] = {
             "high_confidence_count": int(pseudo_stats["high_confidence"]),
@@ -1995,7 +2231,7 @@ class SkillEvoMedVQAPipeline:
             self.memory_bank.save(self.memory_bank_path)
         if (
             self.config.method in GRPO_METHODS
-            and result.bank_action == "grpo_update"
+            and result.bank_action in {"grpo_update", "pseudo_label_update"}
             and self.config.model.backend != "vllm_hybrid"
         ):
             self.engine.save_state(self.output_dir)
